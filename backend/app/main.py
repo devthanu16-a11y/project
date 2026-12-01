@@ -26,18 +26,28 @@ def create_application() -> FastAPI:
         openapi_url="/openapi.json"
     )
 
-    # Ensure localhost:3000 and 127.0.0.1:3000 are always allowed in CORS
+    # Ensure localhost:3000, 127.0.0.1:3000, and any configured FRONTEND_URL are allowed in CORS
     configured_origins = settings.CORS_ORIGINS if isinstance(settings.CORS_ORIGINS, list) else []
+    extra_origins = []
+    if settings.FRONTEND_URL:
+        frontend_origin = settings.FRONTEND_URL.strip().rstrip("/")
+        if frontend_origin and not frontend_origin.startswith(("http://", "https://")):
+            frontend_origin = f"https://{frontend_origin}"
+        if frontend_origin:
+            extra_origins.append(frontend_origin)
+
     allowed_origins = list(dict.fromkeys([
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         *configured_origins,
+        *extra_origins,
     ]))
 
     # CORS configuration (registered before routes so preflight OPTIONS and all responses get CORS headers)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
+        allow_origin_regex=r"^https://[a-zA-Z0-9-]+\.onrender\.com$" if settings.ALLOW_RENDER_ORIGINS else None,
         allow_credentials=True,
         allow_methods=["OPTIONS", "GET", "POST", "PUT", "DELETE", "PATCH"],
         allow_headers=["*"],

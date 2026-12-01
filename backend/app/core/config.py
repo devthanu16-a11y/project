@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     PORT: int = 8000
     HOST: str = "0.0.0.0"
     CORS_ORIGINS: Union[List[str], str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    FRONTEND_URL: str = ""
+    ALLOW_RENDER_ORIGINS: bool = True
 
     # Google Gemini API
     GEMINI_API_KEY: str = ""

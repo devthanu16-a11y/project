@@ -151,6 +151,23 @@ Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
 
 ---
 
+## Deploying to Render
+
+This repository includes a [`render.yaml`](render.yaml) Render Blueprint defining both services (`plant-disease-backend` and `plant-disease-frontend`):
+
+1. **One-Click Blueprint Deploy:**
+   - Open Render: `https://dashboard.render.com/blueprint/new?repo=https://github.com/devthanu16-a11y/project`
+   - Enter the prompted backend environment keys (`GEMINI_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, `CLOUDINARY_*`, `FIREBASE_PROJECT_ID`).
+   - Click **Apply** to build and launch both web services.
+
+2. **Blueprint Highlights:**
+   - **Backend (`plant-disease-backend`):** Uses Python `3.11.9` with PyTorch CPU wheels (`https://download.pytorch.org/whl/cpu`) to avoid multi-gigabyte CUDA downloads, health check `/api/health`, and `ALLOW_RENDER_ORIGINS=true` for `*.onrender.com` CORS support.
+   - **Frontend (`plant-disease-frontend`):** Builds Next.js 14 on Node `20` and automatically wires `NEXT_PUBLIC_API_URL` from the backend service host.
+
+> Note: Render's `free` tier provides 512 MB RAM and sleeps after 15 minutes of inactivity. Upgrading the backend service to `Starter` or higher provides faster warm responses and additional memory for concurrent image/video inference.
+
+---
+
 ## Verification & Build Commands
 
 ```powershell

@@ -11,7 +11,7 @@ import {
   RefreshCw,
   TrendingUp,
 } from 'lucide-react';
-import { TrainingStatusResponse } from '@/lib/api';
+import { API_BASE_URL, TrainingStatusResponse } from '@/lib/api';
 
 interface ModelDashboardSectionProps {
   trainingStatus: TrainingStatusResponse | null;
@@ -19,8 +19,6 @@ interface ModelDashboardSectionProps {
   error?: string | null;
   onRefresh: () => void;
 }
-
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api';
 
 export default function ModelDashboardSection({
   trainingStatus,

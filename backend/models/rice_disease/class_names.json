@@ -1,0 +1,26 @@
+{
+  "class_names": [
+    "Bacterial Leaf Blight",
+    "Brown Spot",
+    "Healthy Rice Leaf",
+    "Leaf Blast",
+    "Leaf scald",
+    "Sheath Blight"
+  ],
+  "class_to_idx": {
+    "Bacterial Leaf Blight": 0,
+    "Brown Spot": 1,
+    "Healthy Rice Leaf": 2,
+    "Leaf Blast": 3,
+    "Leaf scald": 4,
+    "Sheath Blight": 5
+  },
+  "idx_to_class": {
+    "0": "Bacterial Leaf Blight",
+    "1": "Brown Spot",
+    "2": "Healthy Rice Leaf",
+    "3": "Leaf Blast",
+    "4": "Leaf scald",
+    "5": "Sheath Blight"
+  }
+}

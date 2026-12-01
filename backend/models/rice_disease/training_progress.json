@@ -1,0 +1,114 @@
+{
+  "status": "completed",
+  "dataset_image_count": 3829,
+  "num_classes": 6,
+  "class_names": [
+    "Bacterial Leaf Blight",
+    "Brown Spot",
+    "Healthy Rice Leaf",
+    "Leaf Blast",
+    "Leaf scald",
+    "Sheath Blight"
+  ],
+  "class_to_idx": {
+    "Bacterial Leaf Blight": 0,
+    "Brown Spot": 1,
+    "Healthy Rice Leaf": 2,
+    "Leaf Blast": 3,
+    "Leaf scald": 4,
+    "Sheath Blight": 5
+  },
+  "splits": {
+    "train": 2682,
+    "val": 575,
+    "test": 572
+  },
+  "history": {
+    "MobileNetV3-Large": {
+      "train_loss": [
+        1.0373,
+        0.6955,
+        0.5295,
+        0.3154
+      ],
+      "train_acc": [
+        0.6148,
+        0.7498,
+        0.802,
+        0.8926
+      ],
+      "val_loss": [
+        1.287,
+        0.7825,
+        0.4587,
+        0.3432
+      ],
+      "val_acc": [
+        0.5791,
+        0.727,
+        0.8609,
+        0.887
+      ],
+      "learning_rates": [
+        0.000505,
+        1e-05,
+        5.05e-05,
+        1e-06
+      ]
+    },
+    "EfficientNet-B0": {
+      "train_loss": [
+        1.3698,
+        1.0688,
+        0.7756,
+        0.4994
+      ],
+      "train_acc": [
+        0.513,
+        0.6477,
+        0.7427,
+        0.8345
+      ],
+      "val_loss": [
+        1.1431,
+        1.0639,
+        0.5967,
+        0.4711
+      ],
+      "val_acc": [
+        0.6226,
+        0.6261,
+        0.8087,
+        0.8417
+      ],
+      "learning_rates": [
+        0.000505,
+        1e-05,
+        5.05e-05,
+        1e-06
+      ]
+    }
+  },
+  "current_model": "EfficientNet-B0",
+  "current_epoch": 4,
+  "total_epochs": 4,
+  "start_time": "2026-11-30T20:20:10Z",
+  "best_model_name": "MobileNetV3-Large",
+  "current_metrics": {
+    "model": "EfficientNet-B0",
+    "epoch": 4,
+    "train_loss": 0.4994,
+    "train_acc": 0.8345,
+    "val_loss": 0.4711,
+    "val_acc": 0.8417,
+    "best_val_acc": 0.8417
+  },
+  "final_metrics": {
+    "best_model": "MobileNetV3-Large",
+    "test_accuracy": 0.8601,
+    "f1_score_weighted": 0.8591,
+    "precision_weighted": 0.862,
+    "recall_weighted": 0.8601
+  },
+  "completion_time": "2026-11-30T21:04:34Z"
+}

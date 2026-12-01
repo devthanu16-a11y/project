@@ -1,0 +1,24 @@
+{
+  "name": "geo-multimodal-plant-disease-ai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Geo-Aware Multimodal AI Framework for Plant Disease Risk Prediction Using Deep Learning and Retrieval-Augmented Generation",
+  "scripts": {
+    "dev:frontend": "npm run dev --prefix frontend",
+    "build:frontend": "npm run build --prefix frontend",
+    "lint:frontend": "npm run lint --prefix frontend",
+    "test:backend": "python backend/tests/run_tests.py",
+    "start:backend": "python -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000 --reload"
+  },
+  "keywords": [
+    "plant-disease",
+    "deep-learning",
+    "multimodal-ai",
+    "rag",
+    "qdrant",
+    "gemini",
+    "geospatial"
+  ],
+  "author": "",
+  "license": "ISC"
+}

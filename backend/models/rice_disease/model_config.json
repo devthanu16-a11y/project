@@ -1,0 +1,27 @@
+{
+  "selected_architecture": "MobileNetV3-Large",
+  "all_evaluated_architectures": [
+    "MobileNetV3-Large",
+    "EfficientNet-B0"
+  ],
+  "num_classes": 6,
+  "image_size": 224,
+  "mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "dataset_split": {
+    "train": 2682,
+    "val": 575,
+    "test": 572
+  },
+  "optimizer": "AdamW",
+  "loss_function": "CrossEntropyLoss with balanced class weights",
+  "scheduler": "CosineAnnealingLR"
+}

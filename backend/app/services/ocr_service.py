@@ -528,15 +528,18 @@ class OCRLocationService:
             return None, None
 
         normalized = text.replace("°", "° ").replace("º", "° ")
+        # Handle OCR misreading degree symbol as 'o' or '*' right after decimal digits (e.g., 15.836633o -> 15.836633°)
+        normalized = re.sub(r"(\d\.\d{2,10})[oO\*](?=[\s,;]|$)", r"\1° ", normalized)
+        normalized = re.sub(r"\bl[0o]ng(?:itude)?\b", "Long", normalized, flags=re.IGNORECASE)
 
         # 1. Explicit Lat / Lon labels (most common in GPS Map Camera)
         lat_match = re.search(
-            r"(?:lat(?:itude)?)\s*[:=\-]?\s*([+-]?\d{1,2}(?:\.\d{2,12}))\s*°?\s*([NS])?",
+            r"(?:lat(?:itude)?)\s*[:=\.\-]?\s*([+-]?\d{1,2}(?:\.\d{2,12}))\s*°?\s*([NS])?",
             normalized,
             flags=re.IGNORECASE,
         )
         lon_match = re.search(
-            r"(?:lon(?:g(?:itude)?)?|lng)\s*[:=\-]?\s*([+-]?\d{1,3}(?:\.\d{2,12}))\s*°?\s*([EW])?",
+            r"(?:lon(?:g(?:itude)?)?|lng)\s*[:=\.\-]?\s*([+-]?\d{1,3}(?:\.\d{2,12}))\s*°?\s*([EW])?",
             normalized,
             flags=re.IGNORECASE,
         )

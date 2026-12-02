@@ -162,9 +162,10 @@ class EXIFService:
 
         # Handle Missing GPS Metadata
         if not has_gps_ifd:
+            next_step = "Rejecting strict EXIF request." if require_gps else "Proceeding to OCR fallback."
             logger.info(
                 f"[LOCATION-INFO] GPS Metadata Absent | Filename: {filename} | Format: {detected_format} | "
-                f"EXIF: {has_exif} | Routing to user manual location input."
+                f"EXIF: {has_exif} | {next_step}"
             )
             if require_gps:
                 raise GPSMetadataMissingError(

@@ -586,14 +586,19 @@ export default function PlantDiseasePlatformPage() {
             setLocationConfirmed(false);
             pushNotification('Location confirmation required.', 'warning');
           } else {
-            setLocationStatusMsg('Location extracted successfully.');
+            const successMsg =
+              extracted.source === 'image_ocr'
+                ? 'Location successfully extracted from image using OCR.'
+                : 'Location extracted successfully.';
+            setLocationErrorMsg(null);
+            setLocationStatusMsg(successMsg);
             // Auto-confirm clean high-confidence extractions while keeping everything editable
             setLocationConfirmed(extracted.extraction_status === 'detected');
             if (extracted.extraction_status !== 'detected') {
               setLocationNoticeMsg('Partial location detected. Please review fields and confirm.');
               pushNotification('Location confirmation required.', 'warning');
             } else {
-              pushNotification('Location extracted successfully.', 'success');
+              pushNotification(successMsg, 'success');
             }
           }
         } else {
@@ -602,7 +607,7 @@ export default function PlantDiseasePlatformPage() {
           setLocationStatusMsg(null);
           setLocationNoticeMsg(
             extracted.ocr_error ||
-              'No embedded or printed location was found in this image. Please search or click the map to set the field location.'
+              'Automatic location extraction could not identify coordinates. Please enter the field location manually.'
           );
           pushNotification('Location confirmation required.', 'warning');
         }
@@ -612,7 +617,7 @@ export default function PlantDiseasePlatformPage() {
         setLocationConfirmed(false);
         setLocationStatusMsg(null);
         setLocationNoticeMsg(
-          'Automatic location extraction could not read coordinates. Please enter or pick the field location manually.'
+          'Automatic location extraction could not identify coordinates. Please enter the field location manually.'
         );
         setLocationErrorMsg(err?.message || null);
       } finally {
@@ -1573,10 +1578,10 @@ export default function PlantDiseasePlatformPage() {
                         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 border border-slate-200 text-xs font-semibold text-slate-700">
                           <Compass className="w-3.5 h-3.5 text-emerald-800" />
                           {locationSource === 'image_exif'
-                            ? 'Source: Image Metadata'
+                            ? 'Source: EXIF'
                             : locationSource === 'image_ocr'
-                              ? 'Source: Image Text'
-                              : 'Source: Manual Entry'}
+                              ? 'Source: OCR'
+                              : 'Source: MANUAL'}
                         </span>
                       )}
                     </div>

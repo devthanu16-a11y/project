@@ -332,37 +332,46 @@ class OCRLocationService:
             return variants
 
         if cw < 1500:
-            scale = min(2.2, 1500.0 / max(1, cw))
+            scale = min(2.0, 1500.0 / max(1, cw))
             upscaled = cv2.resize(
                 crop,
                 (int(cw * scale), int(ch * scale)),
                 interpolation=cv2.INTER_CUBIC,
             )
+        elif cw > 1800:
+            scale = 1800.0 / float(cw)
+            upscaled = cv2.resize(
+                crop,
+                (int(cw * scale), int(ch * scale)),
+                interpolation=cv2.INTER_AREA,
+            )
         else:
             upscaled = crop
+
+        # Native color crop first (RapidOCR handles dark translucent GPS banners directly in 1 pass)
+        variants.append(upscaled)
 
         gray = cv2.cvtColor(upscaled, cv2.COLOR_BGR2GRAY)
         mean_luma = float(np.mean(gray))
         if mean_luma < 135.0:
-            # GPS Map Camera dark overlay (white text on dark translucent strip) -> invert for sharp black-on-white OCR
+            # Inverted grayscale fallback for low-contrast dark overlays
             inverted = cv2.bitwise_not(gray)
             _, sharp_bw = cv2.threshold(inverted, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
             variants.append(cv2.cvtColor(sharp_bw, cv2.COLOR_GRAY2BGR))
 
-        variants.append(upscaled)
         return variants
 
     @classmethod
     def _preprocess_regions(cls, image_bytes: bytes) -> Tuple[List[np.ndarray], Dict[str, Any]]:
         """
-        Decodes image bytes cleanly, fixes orientation, preserves high resolution,
+        Decodes image bytes cleanly, fixes orientation, keeps readable resolution,
         and isolates overlay regions (bottom banner, top banner, full image).
         """
         img, detected_format, (w, h) = cls._decode_image_from_bytes(image_bytes)
         regions: List[np.ndarray] = []
 
         # 1. Bottom overlay banner (common GPS Map Camera placement)
-        bh_start = int(h * 0.52)
+        bh_start = int(h * 0.55)
         bottom_crop = img[bh_start:h, 0:w]
         regions.extend(cls._enhance_overlay_variants(bottom_crop))
 
@@ -371,10 +380,13 @@ class OCRLocationService:
         top_crop = img[0:th_end, 0:w]
         regions.extend(cls._enhance_overlay_variants(top_crop))
 
-        # 3. Full image preserving resolution cleanly
-        if max(h, w) < 900:
-            scale = 1100.0 / max(1, max(h, w))
+        # 3. Full image bounded to 1100px max dimension for fast, low-memory cloud OCR
+        if max(h, w) < 800:
+            scale = 960.0 / max(1, max(h, w))
             full_img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+        elif max(h, w) > 1200:
+            scale = 1100.0 / float(max(h, w))
+            full_img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
         else:
             full_img = img
         regions.append(full_img)
@@ -483,11 +495,11 @@ class OCRLocationService:
                             lines.append(clean)
                             confidences.append(0.85)
 
-                # Once bottom overlay yields both coordinates AND address text, avoid redundant full-frame passes
+                # Once bottom overlay yields coordinates, stop immediately for fast cloud latency
                 if lines:
                     joined = "\n".join(lines)
                     lat_tmp, lon_tmp = self.parse_coordinates(joined)
-                    if lat_tmp is not None and lon_tmp is not None and idx >= 1:
+                    if lat_tmp is not None and lon_tmp is not None:
                         break
             except Exception as e:
                 logger.warning(f"[OCR-REGION-WARN] Region {idx} failed cleanly: {e}")

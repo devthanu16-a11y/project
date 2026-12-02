@@ -82,6 +82,8 @@ def create_application() -> FastAPI:
     @app.on_event("startup")
     def log_startup_diagnostics():
         diag = ocr_service.get_diagnostics(force_refresh=True)
+        if diag.get("rapidocr_available"):
+            ocr_service._get_rapidocr_engine()
         logger.info(f"OCR runtime diagnostics on startup: {diag}")
 
     @app.get("/", tags=["Root"])

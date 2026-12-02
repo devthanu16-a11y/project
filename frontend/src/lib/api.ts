@@ -328,7 +328,7 @@ export async function extractLocationFromImage(file: File): Promise<ImageLocatio
       method: 'POST',
       body: formData,
     },
-    60000
+    120000
   );
   return parseJsonResponse<ImageLocationExtractResponse>(res, 'Failed to extract location from image');
 }
@@ -344,7 +344,7 @@ export async function uploadGeotaggedImage(file: File): Promise<ImageUploadRespo
       method: 'POST',
       body: formData,
     },
-    60000
+    120000
   );
 
   return parseJsonResponse<ImageUploadResponse>(res, 'Image upload and GPS extraction failed');
@@ -696,7 +696,7 @@ export async function predictDisease(file: File): Promise<DiseasePredictionResul
       method: 'POST',
       body: formData,
     },
-    60000
+    120000
   );
 
   return parseJsonResponse<DiseasePredictionResult>(res, 'Disease prediction failed');

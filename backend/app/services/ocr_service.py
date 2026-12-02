@@ -1,3 +1,5 @@
+import gc
+import importlib.util
 import io
 import logging
 import os
@@ -6,9 +8,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -19,14 +22,6 @@ from ..core.config import settings
 logger = logging.getLogger("plant_disease_ocr")
 
 try:
-    from rapidocr_onnxruntime import RapidOCR
-    RAPIDOCR_IMPORTED = True
-except Exception as _rapid_err:
-    RapidOCR = None
-    RAPIDOCR_IMPORTED = False
-    logger.warning(f"rapidocr_onnxruntime import unavailable: {_rapid_err}")
-
-try:
     import pytesseract
     from pytesseract import Output as TesseractOutput
     PYTESSERACT_IMPORTED = True
@@ -35,6 +30,13 @@ except Exception as _pyt_err:
     TesseractOutput = None
     PYTESSERACT_IMPORTED = False
     logger.warning(f"pytesseract import unavailable: {_pyt_err}")
+
+# Check availability without eagerly importing onnxruntime (~55 MB RSS) unless needed
+RAPIDOCR_SPEC_AVAILABLE = importlib.util.find_spec("rapidocr_onnxruntime") is not None
+
+# Serialize heavy OCR execution on memory-constrained (512 MB) instances
+_OCR_SEMAPHORE = threading.Semaphore(1)
+_OCR_EXEC_TIMEOUT_SEC = 15
 
 # Standard list of Indian states & UTs plus major global countries for structured address parsing
 # (used strictly to classify parsed tokens from OCR text, never to fabricate values).
@@ -56,15 +58,15 @@ KNOWN_COUNTRIES = {
 
 class OCRLocationService:
     """
-    Cross-platform OCR & GPS address parser (Windows & Linux/Render).
-    Extracts printed GPS coordinates, Plus Codes, postal PIN codes, date/time, and
-    administrative address details (village/town, district, state, country) from
-    uploaded JPEG/JPG/PNG plant photographs cleanly in memory.
+    Memory-efficient cross-platform OCR & GPS address parser (Windows & Linux/Render 512 MB).
+    Processes one bounded crop at a time using Pillow context managers and releases
+    temporary arrays immediately so peak RSS stays within Render's 512 MB container limit.
 
     Engine priority:
-      1. Tesseract OCR (pytesseract + tesseract-ocr + eng traineddata) when installed
-      2. Cached EasyOCR (when local ~/.EasyOCR/model weights are present)
-      3. Windows native OCR (Windows.Media.Ocr via PowerShell fallback on Windows)
+      1. Tesseract OCR (external subprocess ~35 MB peak, 0 MB resident RAM) when installed
+      2. RapidOCR (lazy-imported pure-Python ONNX fallback when Tesseract is absent)
+      3. Cached EasyOCR (when local ~/.EasyOCR/model weights are present)
+      4. Windows native OCR (Windows.Media.Ocr fallback on local Windows)
     """
 
     def __init__(self):
@@ -125,6 +127,8 @@ class OCRLocationService:
             except Exception as e:
                 logger.warning(f"[OCR-DIAG] Tesseract binary probe failed: {e}")
 
+        rapidocr_available = RAPIDOCR_SPEC_AVAILABLE and not self._rapid_init_failed
+
         model_dir = os.path.join(os.path.expanduser("~"), ".EasyOCR", "model")
         easyocr_cached = (
             os.path.exists(os.path.join(model_dir, "craft_mlt_25k.pth"))
@@ -138,14 +142,13 @@ class OCRLocationService:
             and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "win_ocr.ps1"))
         )
 
-        rapidocr_available = RAPIDOCR_IMPORTED and not self._rapid_init_failed
-        any_available = rapidocr_available or tesseract_available or easyocr_cached or win_ocr_available
+        any_available = tesseract_available or rapidocr_available or easyocr_cached or win_ocr_available
         primary_engine = (
-            "rapidocr"
-            if rapidocr_available
+            "tesseract"
+            if tesseract_available
             else (
-                "tesseract"
-                if tesseract_available
+                "rapidocr"
+                if rapidocr_available
                 else ("easyocr" if easyocr_cached else ("windows_ocr" if win_ocr_available else "unavailable"))
             )
         )
@@ -153,25 +156,25 @@ class OCRLocationService:
         diag = {
             "ocr_available": any_available,
             "primary_engine": primary_engine,
-            "rapidocr_available": rapidocr_available,
             "tesseract_available": tesseract_available,
             "tesseract_cmd": tesseract_cmd,
             "tesseract_version": tesseract_version,
             "eng_traineddata_available": eng_available,
             "tesseract_languages": languages,
+            "rapidocr_available": rapidocr_available,
             "easyocr_cached": easyocr_cached,
             "windows_ocr_available": win_ocr_available,
             "pytesseract_installed": PYTESSERACT_IMPORTED,
         }
         self._diagnostics_cache = diag
         logger.info(
-            "[OCR-STARTUP-DIAG] available=%s, primary=%s, rapidocr=%s, tesseract=%s (version=%s, eng=%s), easyocr_cached=%s, windows_ocr=%s",
+            "[OCR-STARTUP-DIAG] available=%s, primary=%s, tesseract=%s (version=%s, eng=%s), rapidocr=%s, easyocr_cached=%s, windows_ocr=%s",
             any_available,
             primary_engine,
-            rapidocr_available,
             tesseract_available,
             tesseract_version,
             eng_available,
+            rapidocr_available,
             easyocr_cached,
             win_ocr_available,
         )
@@ -180,9 +183,10 @@ class OCRLocationService:
     def _get_rapidocr_engine(self):
         if self._rapid_engine is not None:
             return self._rapid_engine
-        if self._rapid_init_failed or not RAPIDOCR_IMPORTED:
+        if self._rapid_init_failed or not RAPIDOCR_SPEC_AVAILABLE:
             return None
         try:
+            from rapidocr_onnxruntime import RapidOCR
             self._rapid_engine = RapidOCR()
             return self._rapid_engine
         except Exception as e:
@@ -210,7 +214,7 @@ class OCRLocationService:
 
     @staticmethod
     def _run_tesseract_ocr(region: np.ndarray) -> Tuple[List[str], List[float]]:
-        """Runs Tesseract OCR cleanly in memory without writing permanent disk files."""
+        """Runs Tesseract OCR cleanly via bounded-timeout subprocess without writing permanent files."""
         if not PYTESSERACT_IMPORTED:
             return [], []
 
@@ -219,46 +223,48 @@ class OCRLocationService:
         else:
             rgb_or_gray = region
 
-        # PSM 6 (uniform block of text) is reliable for dense GPS Map Camera overlays
         lines_out: List[str] = []
         confs_out: List[float] = []
-        for psm in ("--oem 3 --psm 6", "--oem 3 --psm 11"):
-            data = pytesseract.image_to_data(
-                rgb_or_gray,
-                lang="eng",
-                config=psm,
-                output_type=TesseractOutput.DICT,
-            )
-            grouped: Dict[Tuple[int, int, int], List[Tuple[str, float]]] = {}
-            n_items = len(data.get("text", []))
-            for i in range(n_items):
-                word = (data["text"][i] or "").strip()
-                if not word:
-                    continue
-                try:
-                    conf = float(data["conf"][i])
-                except Exception:
-                    conf = -1.0
-                key = (
-                    int(data.get("block_num", [0] * n_items)[i]),
-                    int(data.get("par_num", [0] * n_items)[i]),
-                    int(data.get("line_num", [0] * n_items)[i]),
+        try:
+            for psm in ("--oem 3 --psm 6", "--oem 3 --psm 11"):
+                data = pytesseract.image_to_data(
+                    rgb_or_gray,
+                    lang="eng",
+                    config=psm,
+                    timeout=_OCR_EXEC_TIMEOUT_SEC,
+                    output_type=TesseractOutput.DICT,
                 )
-                grouped.setdefault(key, []).append((word, max(0.0, conf / 100.0) if conf >= 0 else 0.5))
+                grouped: Dict[Tuple[int, int, int], List[Tuple[str, float]]] = {}
+                n_items = len(data.get("text", []))
+                for i in range(n_items):
+                    word = (data["text"][i] or "").strip()
+                    if not word:
+                        continue
+                    try:
+                        conf = float(data["conf"][i])
+                    except Exception:
+                        conf = -1.0
+                    key = (
+                        int(data.get("block_num", [0] * n_items)[i]),
+                        int(data.get("par_num", [0] * n_items)[i]),
+                        int(data.get("line_num", [0] * n_items)[i]),
+                    )
+                    grouped.setdefault(key, []).append((word, max(0.0, conf / 100.0) if conf >= 0 else 0.5))
 
-            for key in sorted(grouped.keys()):
-                words_and_confs = grouped[key]
-                line_text = " ".join(w for w, _ in words_and_confs).strip()
-                if line_text:
-                    lines_out.append(line_text)
-                    avg_line_conf = sum(c for _, c in words_and_confs) / len(words_and_confs)
-                    confs_out.append(avg_line_conf)
+                for key in sorted(grouped.keys()):
+                    words_and_confs = grouped[key]
+                    line_text = " ".join(w for w, _ in words_and_confs).strip()
+                    if line_text:
+                        lines_out.append(line_text)
+                        avg_line_conf = sum(c for _, c in words_and_confs) / len(words_and_confs)
+                        confs_out.append(avg_line_conf)
 
-            # Stop early if PSM 6 already captured coordinates cleanly
-            if lines_out:
-                lat_tmp, lon_tmp = OCRLocationService.parse_coordinates("\n".join(lines_out))
-                if lat_tmp is not None and lon_tmp is not None:
-                    break
+                if lines_out:
+                    lat_tmp, lon_tmp = OCRLocationService.parse_coordinates("\n".join(lines_out))
+                    if lat_tmp is not None and lon_tmp is not None:
+                        break
+        finally:
+            del rgb_or_gray
 
         return lines_out, confs_out
 
@@ -294,115 +300,159 @@ class OCRLocationService:
                     pass
 
     @staticmethod
-    def _decode_image_from_bytes(image_bytes: bytes) -> Tuple[np.ndarray, str, Tuple[int, int]]:
+    def _pil_to_bgr(pil_crop: Image.Image) -> np.ndarray:
+        """Converts a small Pillow crop cleanly (handling alpha) to BGR numpy array."""
+        if pil_crop.mode in ("RGBA", "LA") or (
+            pil_crop.mode == "P" and "transparency" in pil_crop.info
+        ):
+            with pil_crop.convert("RGBA") as rgba:
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                arr = np.asarray(bg, dtype=np.uint8)
+                bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+                bg.close()
+                return bgr
+        if pil_crop.mode != "RGB":
+            with pil_crop.convert("RGB") as rgb:
+                return cv2.cvtColor(np.asarray(rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+        return cv2.cvtColor(np.asarray(pil_crop, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+
+    @classmethod
+    def _decode_image_from_bytes(cls, image_bytes: bytes) -> Tuple[np.ndarray, str, Tuple[int, int]]:
         """
         Decodes PNG/JPEG bytes in memory using Pillow + EXIF orientation normalization
-        so camera rotation and alpha channels render properly without disk writes.
+        (bounded to max 1600px to keep RAM well under 512 MB).
         """
         with Image.open(io.BytesIO(image_bytes)) as pil_img:
             detected_format = (pil_img.format or "UNKNOWN").upper()
             pil_oriented = ImageOps.exif_transpose(pil_img)
-
-            # Flatten RGBA/LA/P onto clean background so text contrast is preserved
-            if pil_oriented.mode in ("RGBA", "LA") or (
-                pil_oriented.mode == "P" and "transparency" in pil_oriented.info
-            ):
-                rgba = pil_oriented.convert("RGBA")
-                bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                bg.paste(rgba, mask=rgba.split()[3])
-                rgb_img = bg
-            else:
-                rgb_img = pil_oriented.convert("RGB")
-
-            np_rgb = np.array(rgb_img)
-            bgr_img = cv2.cvtColor(np_rgb, cv2.COLOR_RGB2BGR)
-            h, w = bgr_img.shape[:2]
-            return bgr_img, detected_format, (w, h)
-
-    @staticmethod
-    def _enhance_overlay_variants(crop: np.ndarray) -> List[np.ndarray]:
-        """
-        Builds crisp variants for watermark overlays while preserving full readable resolution:
-          - Upscaled color crop (good for light backgrounds / dark text)
-          - Inverted high-contrast grayscale crop when overlay is dark with bright white/yellow text
-        """
-        variants: List[np.ndarray] = []
-        ch, cw = crop.shape[:2]
-        if ch <= 0 or cw <= 0:
-            return variants
-
-        if cw < 1500:
-            scale = min(2.0, 1500.0 / max(1, cw))
-            upscaled = cv2.resize(
-                crop,
-                (int(cw * scale), int(ch * scale)),
-                interpolation=cv2.INTER_CUBIC,
-            )
-        elif cw > 1800:
-            scale = 1800.0 / float(cw)
-            upscaled = cv2.resize(
-                crop,
-                (int(cw * scale), int(ch * scale)),
-                interpolation=cv2.INTER_AREA,
-            )
-        else:
-            upscaled = crop
-
-        # Native color crop first (RapidOCR handles dark translucent GPS banners directly in 1 pass)
-        variants.append(upscaled)
-
-        gray = cv2.cvtColor(upscaled, cv2.COLOR_BGR2GRAY)
-        mean_luma = float(np.mean(gray))
-        if mean_luma < 135.0:
-            # Inverted grayscale fallback for low-contrast dark overlays
-            inverted = cv2.bitwise_not(gray)
-            _, sharp_bw = cv2.threshold(inverted, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            variants.append(cv2.cvtColor(sharp_bw, cv2.COLOR_GRAY2BGR))
-
-        return variants
+            try:
+                w, h = pil_oriented.size
+                if max(w, h) > 1600:
+                    scale = 1600.0 / float(max(w, h))
+                    pil_oriented = pil_oriented.resize(
+                        (max(1, int(w * scale)), max(1, int(h * scale))),
+                        Image.Resampling.BILINEAR,
+                    )
+                    w, h = pil_oriented.size
+                bgr_img = cls._pil_to_bgr(pil_oriented)
+                return bgr_img, detected_format, (w, h)
+            finally:
+                if pil_oriented is not pil_img:
+                    pil_oriented.close()
 
     @classmethod
-    def _preprocess_regions(cls, image_bytes: bytes) -> Tuple[List[np.ndarray], Dict[str, Any]]:
+    def _iter_targeted_crops(
+        cls,
+        image_bytes: bytes,
+        prefer_inverted_first: bool = False,
+    ) -> Iterator[Tuple[str, np.ndarray, Dict[str, Any]]]:
         """
-        Decodes image bytes cleanly, fixes orientation, keeps readable resolution,
-        and isolates overlay regions (bottom banner, top banner, full image).
+        Streams one small cropped numpy array at a time from a Pillow context manager:
+          1. Lower GPS overlay crop (bottom 45%) upscaled cleanly to ~1400px width
+          2. High-contrast inverted lower crop (for white text on dark translucent strips)
+          3. Controlled fallback: top 30% banner or bounded 1024px full image
+        Never holds multiple full-resolution arrays in memory simultaneously.
         """
-        img, detected_format, (w, h) = cls._decode_image_from_bytes(image_bytes)
-        regions: List[np.ndarray] = []
+        file_size_kb = round(len(image_bytes) / 1024.0, 1)
+        with Image.open(io.BytesIO(image_bytes)) as raw_img:
+            detected_format = (raw_img.format or "UNKNOWN").upper()
+            orig_w, orig_h = raw_img.size
+            oriented = ImageOps.exif_transpose(raw_img)
+            try:
+                w, h = oriented.size
+                # Downscale giant phone photos (>1600px) immediately in Pillow before cropping
+                if max(w, h) > 1600:
+                    scale = 1600.0 / float(max(w, h))
+                    new_size = (max(1, int(w * scale)), max(1, int(h * scale)))
+                    resized_pil = oriented.resize(new_size, Image.Resampling.BILINEAR)
+                    if oriented is not raw_img:
+                        oriented.close()
+                    oriented = resized_pil
+                    w, h = oriented.size
 
-        # 1. Bottom overlay banner (common GPS Map Camera placement)
-        bh_start = int(h * 0.55)
-        bottom_crop = img[bh_start:h, 0:w]
-        regions.extend(cls._enhance_overlay_variants(bottom_crop))
+                base_meta = {
+                    "detected_format": detected_format,
+                    "file_size_kb": file_size_kb,
+                    "orig_width": orig_w,
+                    "orig_height": orig_h,
+                    "decoded_width": w,
+                    "decoded_height": h,
+                }
+                logger.info(
+                    "[OCR-PREPROCESS] format=%s size_kb=%.1f orig=%dx%d working=%dx%d",
+                    detected_format,
+                    file_size_kb,
+                    orig_w,
+                    orig_h,
+                    w,
+                    h,
+                )
 
-        # 2. Top overlay banner (alternative camera timestamp apps)
-        th_end = int(h * 0.30)
-        top_crop = img[0:th_end, 0:w]
-        regions.extend(cls._enhance_overlay_variants(top_crop))
+                # Crop 1: Lower 45% GPS overlay region
+                bh_start = int(h * 0.55)
+                with oriented.crop((0, bh_start, w, h)) as bottom_pil:
+                    cw, ch = bottom_pil.size
+                    if cw < 1400:
+                        scale_b = min(2.0, 1400.0 / max(1, cw))
+                        up_pil = bottom_pil.resize(
+                            (max(1, int(cw * scale_b)), max(1, int(ch * scale_b))),
+                            Image.Resampling.BICUBIC,
+                        )
+                        bottom_bgr = cls._pil_to_bgr(up_pil)
+                        up_pil.close()
+                    else:
+                        bottom_bgr = cls._pil_to_bgr(bottom_pil)
 
-        # 3. Full image bounded to 1100px max dimension for fast, low-memory cloud OCR
-        if max(h, w) < 800:
-            scale = 960.0 / max(1, max(h, w))
-            full_img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
-        elif max(h, w) > 1200:
-            scale = 1100.0 / float(max(h, w))
-            full_img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-        else:
-            full_img = img
-        regions.append(full_img)
+                crop_h, crop_w = bottom_bgr.shape[:2]
+                gray = cv2.cvtColor(bottom_bgr, cv2.COLOR_BGR2GRAY)
+                is_dark_overlay = float(np.mean(gray)) < 135.0
 
-        decode_meta = {
-            "detected_format": detected_format,
-            "decoded_width": w,
-            "decoded_height": h,
-            "regions_prepared": len(regions),
-        }
-        return regions, decode_meta
+                if prefer_inverted_first and is_dark_overlay:
+                    inverted = cv2.bitwise_not(gray)
+                    _, sharp_bw = cv2.threshold(inverted, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    inv_bgr = cv2.cvtColor(sharp_bw, cv2.COLOR_GRAY2BGR)
+                    del inverted, sharp_bw, gray
+                    yield ("bottom_inverted", inv_bgr, {**base_meta, "crop_dims": f"{crop_w}x{crop_h}"})
+                    yield ("bottom_color", bottom_bgr, {**base_meta, "crop_dims": f"{crop_w}x{crop_h}"})
+                else:
+                    yield ("bottom_color", bottom_bgr, {**base_meta, "crop_dims": f"{crop_w}x{crop_h}"})
+                    if is_dark_overlay:
+                        inverted = cv2.bitwise_not(gray)
+                        _, sharp_bw = cv2.threshold(inverted, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                        inv_bgr = cv2.cvtColor(sharp_bw, cv2.COLOR_GRAY2BGR)
+                        del inverted, sharp_bw, gray
+                        yield ("bottom_inverted", inv_bgr, {**base_meta, "crop_dims": f"{crop_w}x{crop_h}"})
+                    else:
+                        del gray
+
+                # Crop 2: Controlled fallback - top 30% banner (for top-stamped camera overlays)
+                th_end = max(1, int(h * 0.30))
+                with oriented.crop((0, 0, w, th_end)) as top_pil:
+                    top_bgr = cls._pil_to_bgr(top_pil)
+                th, tw = top_bgr.shape[:2]
+                yield ("top_banner", top_bgr, {**base_meta, "crop_dims": f"{tw}x{th}"})
+
+                # Crop 3: Controlled bounded full-image fallback (<= 1000px max dim)
+                if max(w, h) > 1000:
+                    f_scale = 1000.0 / float(max(w, h))
+                    with oriented.resize(
+                        (max(1, int(w * f_scale)), max(1, int(h * f_scale))),
+                        Image.Resampling.BILINEAR,
+                    ) as full_pil:
+                        full_bgr = cls._pil_to_bgr(full_pil)
+                else:
+                    full_bgr = cls._pil_to_bgr(oriented)
+                fh, fw = full_bgr.shape[:2]
+                yield ("bounded_full", full_bgr, {**base_meta, "crop_dims": f"{fw}x{fh}"})
+            finally:
+                if oriented is not raw_img:
+                    oriented.close()
 
     def run_ocr(self, image_bytes: bytes) -> Tuple[List[str], float, Dict[str, Any]]:
         """
-        Runs cross-platform OCR across watermark regions and full image,
-        returning deduplicated lines, mean confidence, and structured diagnostics.
+        Runs memory-bounded OCR on targeted image crops one at a time,
+        returning deduplicated text lines, mean confidence, and structured diagnostics.
         """
         t0 = time.perf_counter()
         diag = self.get_diagnostics()
@@ -411,22 +461,13 @@ class OCRLocationService:
             "engine_used": diag["primary_engine"],
             "engine_version": diag.get("tesseract_version"),
             "language_available": (
-                diag.get("rapidocr_available")
-                or diag.get("eng_traineddata_available")
+                diag.get("eng_traineddata_available")
+                or diag.get("rapidocr_available")
                 or diag.get("easyocr_cached")
                 or diag.get("windows_ocr_available")
             ),
             "ocr_error": None,
         }
-
-        try:
-            regions, decode_meta = self._preprocess_regions(image_bytes)
-            meta.update(decode_meta)
-        except Exception as e:
-            meta["ocr_duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-            meta["ocr_error"] = "Unable to decode uploaded image for text recognition."
-            logger.exception("[OCR-DECODE-ERROR] Failed to decode/preprocess image bytes: %s", e)
-            return [], 0.0, meta
 
         if not diag["ocr_available"]:
             meta["ocr_duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -437,28 +478,58 @@ class OCRLocationService:
             logger.error("[OCR-ENGINE-MISSING] No OCR engine available: %s", diag)
             return [], 0.0, meta
 
-        rapid_engine = self._get_rapidocr_engine() if diag.get("rapidocr_available") else None
-        reader = (
-            self._get_easyocr_reader()
-            if (rapid_engine is None and not diag["tesseract_available"])
-            else None
-        )
+        acquired = _OCR_SEMAPHORE.acquire(timeout=20.0)
+        if not acquired:
+            meta["ocr_duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            meta["ocr_error"] = "Text recognition is busy with another image. Please try again or enter location manually."
+            logger.warning("[OCR-TIMEOUT] Semaphore acquisition timed out after 20s")
+            return [], 0.0, meta
+
         seen_normalized = set()
         lines: List[str] = []
         confidences: List[float] = []
+        regions_processed = 0
 
-        for idx, region in enumerate(regions):
-            try:
-                if rapid_engine is not None:
-                    results, _elapse = rapid_engine(region)
-                    if results:
-                        for item in results:
-                            if len(item) >= 3:
-                                text, conf = item[1], float(item[2])
-                            elif len(item) == 2:
-                                text, conf = item[1], 0.85
-                            else:
-                                continue
+        try:
+            rapid_engine = self._get_rapidocr_engine() if (not diag["tesseract_available"] and diag.get("rapidocr_available")) else None
+            reader = self._get_easyocr_reader() if (not diag["tesseract_available"] and rapid_engine is None) else None
+
+            for region_name, region, crop_meta in self._iter_targeted_crops(
+                image_bytes,
+                prefer_inverted_first=diag["tesseract_available"],
+            ):
+                regions_processed += 1
+                meta.update(crop_meta)
+                try:
+                    if diag["tesseract_available"]:
+                        t_lines, t_confs = self._run_tesseract_ocr(region)
+                        for clean, conf in zip(t_lines, t_confs):
+                            norm = clean.lower()
+                            if norm not in seen_normalized:
+                                seen_normalized.add(norm)
+                                lines.append(clean)
+                                confidences.append(float(conf))
+                    elif rapid_engine is not None:
+                        results, _elapse = rapid_engine(region)
+                        if results:
+                            for item in results:
+                                if len(item) >= 3:
+                                    text, conf = item[1], float(item[2])
+                                elif len(item) == 2:
+                                    text, conf = item[1], 0.85
+                                else:
+                                    continue
+                                clean = " ".join(str(text).strip().split())
+                                if not clean:
+                                    continue
+                                norm = clean.lower()
+                                if norm not in seen_normalized:
+                                    seen_normalized.add(norm)
+                                    lines.append(clean)
+                                    confidences.append(conf)
+                    elif reader is not None:
+                        results = reader.readtext(region, detail=1, paragraph=False)
+                        for _bbox, text, conf in results:
                             clean = " ".join(str(text).strip().split())
                             if not clean:
                                 continue
@@ -466,55 +537,54 @@ class OCRLocationService:
                             if norm not in seen_normalized:
                                 seen_normalized.add(norm)
                                 lines.append(clean)
-                                confidences.append(conf)
-                elif diag["tesseract_available"]:
-                    t_lines, t_confs = self._run_tesseract_ocr(region)
-                    for clean, conf in zip(t_lines, t_confs):
-                        norm = clean.lower()
-                        if norm not in seen_normalized:
-                            seen_normalized.add(norm)
-                            lines.append(clean)
-                            confidences.append(float(conf))
-                elif reader is not None:
-                    results = reader.readtext(region, detail=1, paragraph=False)
-                    for _bbox, text, conf in results:
-                        clean = " ".join(str(text).strip().split())
-                        if not clean:
-                            continue
-                        norm = clean.lower()
-                        if norm not in seen_normalized:
-                            seen_normalized.add(norm)
-                            lines.append(clean)
-                            confidences.append(float(conf))
-                else:
-                    win_lines = self._run_windows_ocr(region)
-                    for clean in win_lines:
-                        norm = clean.lower()
-                        if norm not in seen_normalized:
-                            seen_normalized.add(norm)
-                            lines.append(clean)
-                            confidences.append(0.85)
+                                confidences.append(float(conf))
+                    else:
+                        win_lines = self._run_windows_ocr(region)
+                        for clean in win_lines:
+                            norm = clean.lower()
+                            if norm not in seen_normalized:
+                                seen_normalized.add(norm)
+                                lines.append(clean)
+                                confidences.append(0.85)
+                except Exception as e:
+                    logger.warning("[OCR-REGION-WARN] region=%s failed cleanly: %s", region_name, e)
+                    logger.debug(traceback.format_exc())
+                finally:
+                    # Release crop array immediately before next crop
+                    del region
+                    gc.collect()
 
-                # Once bottom overlay yields coordinates, stop immediately for fast cloud latency
+                # Stop immediately once coordinates are found in bottom overlay
                 if lines:
-                    joined = "\n".join(lines)
-                    lat_tmp, lon_tmp = self.parse_coordinates(joined)
+                    lat_tmp, lon_tmp = self.parse_coordinates("\n".join(lines))
                     if lat_tmp is not None and lon_tmp is not None:
+                        logger.info("[OCR-EARLY-EXIT] Extracted coordinates from crop=%s", region_name)
                         break
-            except Exception as e:
-                logger.warning(f"[OCR-REGION-WARN] Region {idx} failed cleanly: {e}")
-                logger.debug(traceback.format_exc())
+
+                # Enforce overall OCR wall-clock guard (25s) so Render worker never hangs
+                if (time.perf_counter() - t0) > 25.0:
+                    logger.warning("[OCR-TIMEOUT] Stopping fallback passes after 25s wall-clock limit")
+                    break
+        except Exception as e:
+            meta["ocr_error"] = "Unable to decode uploaded image for text recognition."
+            logger.exception("[OCR-EXEC-ERROR] Image OCR processing failed: %s", e)
+        finally:
+            if os.getenv("RENDER") or settings.ENVIRONMENT == "production":
+                self._rapid_engine = None
+                self._reader = None
+            _OCR_SEMAPHORE.release()
+            gc.collect()
 
         mean_conf = round(sum(confidences) / len(confidences), 4) if confidences else 0.0
         meta["ocr_duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        meta["regions_prepared"] = regions_processed
         meta["lines_extracted"] = len(lines)
         logger.info(
-            "[OCR-EXEC] engine=%s format=%s size=%sx%s regions=%s lines=%s conf=%s duration_ms=%s",
+            "[OCR-EXEC] engine=%s format=%s crop=%s regions=%s lines=%s conf=%s duration_ms=%s",
             meta["engine_used"],
             meta.get("detected_format"),
-            meta.get("decoded_width"),
-            meta.get("decoded_height"),
-            meta.get("regions_prepared"),
+            meta.get("crop_dims"),
+            regions_processed,
             len(lines),
             mean_conf,
             meta["ocr_duration_ms"],
@@ -540,7 +610,6 @@ class OCRLocationService:
             return None, None
 
         normalized = text.replace("°", "° ").replace("º", "° ")
-        # Handle OCR misreading degree symbol as 'o' or '*' right after decimal digits (e.g., 15.836633o -> 15.836633°)
         normalized = re.sub(r"(\d\.\d{2,10})[oO\*](?=[\s,;]|$)", r"\1° ", normalized)
         normalized = re.sub(r"\bl[0o]ng(?:itude)?\b", "Long", normalized, flags=re.IGNORECASE)
 
@@ -789,7 +858,7 @@ class OCRLocationService:
         }
 
     def extract_from_image_bytes(self, image_bytes: bytes) -> Dict[str, Any]:
-        """Runs cross-platform OCR on image bytes and returns parsed structured location fields + diagnostics."""
+        """Runs memory-bounded OCR on image bytes and returns parsed structured location fields + diagnostics."""
         lines, mean_conf, diag_meta = self.run_ocr(image_bytes)
         raw_text = "\n".join(lines)
         parsed = self.parse_text_block(raw_text, ocr_confidence=mean_conf)

@@ -12,6 +12,9 @@ logging.basicConfig(
     level=logging.INFO if not settings.DEBUG else logging.DEBUG,
     format="%(asctime)s - [%(levelname)s] - %(name)s - %(message)s"
 )
+# Suppress verbose Pillow/HTTP debug logs in production
+for _noisy_logger in ("PIL", "PIL.TiffImagePlugin", "PIL.PngImagePlugin", "httpcore", "httpx", "multipart"):
+    logging.getLogger(_noisy_logger).setLevel(logging.WARNING if not settings.DEBUG else logging.INFO)
 logger = logging.getLogger("plant_disease_backend")
 
 def create_application() -> FastAPI:
@@ -82,8 +85,6 @@ def create_application() -> FastAPI:
     @app.on_event("startup")
     def log_startup_diagnostics():
         diag = ocr_service.get_diagnostics(force_refresh=True)
-        if diag.get("rapidocr_available"):
-            ocr_service._get_rapidocr_engine()
         logger.info(f"OCR runtime diagnostics on startup: {diag}")
 
     @app.get("/", tags=["Root"])

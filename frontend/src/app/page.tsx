@@ -599,6 +599,7 @@ export default function PlantDiseasePlatformPage() {
         } else {
           setLocationSource('user_manual');
           setLocationConfirmed(false);
+          setLocationStatusMsg(null);
           setLocationNoticeMsg(
             extracted.ocr_error ||
               'No embedded or printed location was found in this image. Please search or click the map to set the field location.'
@@ -609,6 +610,7 @@ export default function PlantDiseasePlatformPage() {
         if (latestUploadIdRef.current !== uploadToken) return;
         setLocationSource('user_manual');
         setLocationConfirmed(false);
+        setLocationStatusMsg(null);
         setLocationNoticeMsg(
           'Automatic location extraction could not read coordinates. Please enter or pick the field location manually.'
         );

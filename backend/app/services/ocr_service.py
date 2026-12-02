@@ -19,6 +19,14 @@ from ..core.config import settings
 logger = logging.getLogger("plant_disease_ocr")
 
 try:
+    from rapidocr_onnxruntime import RapidOCR
+    RAPIDOCR_IMPORTED = True
+except Exception as _rapid_err:
+    RapidOCR = None
+    RAPIDOCR_IMPORTED = False
+    logger.warning(f"rapidocr_onnxruntime import unavailable: {_rapid_err}")
+
+try:
     import pytesseract
     from pytesseract import Output as TesseractOutput
     PYTESSERACT_IMPORTED = True
@@ -62,6 +70,8 @@ class OCRLocationService:
     def __init__(self):
         self._reader = None
         self._reader_init_failed = False
+        self._rapid_engine = None
+        self._rapid_init_failed = False
         self._diagnostics_cache: Optional[Dict[str, Any]] = None
         self._configured_tesseract_cmd: Optional[str] = None
 
@@ -128,16 +138,22 @@ class OCRLocationService:
             and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "win_ocr.ps1"))
         )
 
-        any_available = tesseract_available or easyocr_cached or win_ocr_available
+        rapidocr_available = RAPIDOCR_IMPORTED and not self._rapid_init_failed
+        any_available = rapidocr_available or tesseract_available or easyocr_cached or win_ocr_available
         primary_engine = (
-            "tesseract"
-            if tesseract_available
-            else ("easyocr" if easyocr_cached else ("windows_ocr" if win_ocr_available else "unavailable"))
+            "rapidocr"
+            if rapidocr_available
+            else (
+                "tesseract"
+                if tesseract_available
+                else ("easyocr" if easyocr_cached else ("windows_ocr" if win_ocr_available else "unavailable"))
+            )
         )
 
         diag = {
             "ocr_available": any_available,
             "primary_engine": primary_engine,
+            "rapidocr_available": rapidocr_available,
             "tesseract_available": tesseract_available,
             "tesseract_cmd": tesseract_cmd,
             "tesseract_version": tesseract_version,
@@ -149,9 +165,10 @@ class OCRLocationService:
         }
         self._diagnostics_cache = diag
         logger.info(
-            "[OCR-STARTUP-DIAG] available=%s, primary=%s, tesseract=%s (version=%s, eng=%s), easyocr_cached=%s, windows_ocr=%s",
+            "[OCR-STARTUP-DIAG] available=%s, primary=%s, rapidocr=%s, tesseract=%s (version=%s, eng=%s), easyocr_cached=%s, windows_ocr=%s",
             any_available,
             primary_engine,
+            rapidocr_available,
             tesseract_available,
             tesseract_version,
             eng_available,
@@ -159,6 +176,19 @@ class OCRLocationService:
             win_ocr_available,
         )
         return dict(diag)
+
+    def _get_rapidocr_engine(self):
+        if self._rapid_engine is not None:
+            return self._rapid_engine
+        if self._rapid_init_failed or not RAPIDOCR_IMPORTED:
+            return None
+        try:
+            self._rapid_engine = RapidOCR()
+            return self._rapid_engine
+        except Exception as e:
+            logger.warning(f"[OCR-ENGINE] RapidOCR initialization failed ({e})")
+            self._rapid_init_failed = True
+            return None
 
     def _get_easyocr_reader(self):
         if self._reader is not None:
@@ -368,7 +398,12 @@ class OCRLocationService:
             "ocr_available": diag["ocr_available"],
             "engine_used": diag["primary_engine"],
             "engine_version": diag.get("tesseract_version"),
-            "language_available": diag.get("eng_traineddata_available") or diag.get("easyocr_cached") or diag.get("windows_ocr_available"),
+            "language_available": (
+                diag.get("rapidocr_available")
+                or diag.get("eng_traineddata_available")
+                or diag.get("easyocr_cached")
+                or diag.get("windows_ocr_available")
+            ),
             "ocr_error": None,
         }
 
@@ -390,14 +425,37 @@ class OCRLocationService:
             logger.error("[OCR-ENGINE-MISSING] No OCR engine available: %s", diag)
             return [], 0.0, meta
 
-        reader = self._get_easyocr_reader() if not diag["tesseract_available"] else None
+        rapid_engine = self._get_rapidocr_engine() if diag.get("rapidocr_available") else None
+        reader = (
+            self._get_easyocr_reader()
+            if (rapid_engine is None and not diag["tesseract_available"])
+            else None
+        )
         seen_normalized = set()
         lines: List[str] = []
         confidences: List[float] = []
 
         for idx, region in enumerate(regions):
             try:
-                if diag["tesseract_available"]:
+                if rapid_engine is not None:
+                    results, _elapse = rapid_engine(region)
+                    if results:
+                        for item in results:
+                            if len(item) >= 3:
+                                text, conf = item[1], float(item[2])
+                            elif len(item) == 2:
+                                text, conf = item[1], 0.85
+                            else:
+                                continue
+                            clean = " ".join(str(text).strip().split())
+                            if not clean:
+                                continue
+                            norm = clean.lower()
+                            if norm not in seen_normalized:
+                                seen_normalized.add(norm)
+                                lines.append(clean)
+                                confidences.append(conf)
+                elif diag["tesseract_available"]:
                     t_lines, t_confs = self._run_tesseract_ocr(region)
                     for clean, conf in zip(t_lines, t_confs):
                         norm = clean.lower()

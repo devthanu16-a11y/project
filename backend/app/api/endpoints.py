@@ -60,6 +60,12 @@ router = APIRouter()
 @router.get("/health", response_model=HealthCheckResponse, summary="API Health and Subsystem Status")
 def health_check():
     rag_health = rag_service.check_health()
+    ocr_diag = ocr_service.get_diagnostics()
+    ocr_status = (
+        f"{ocr_diag.get('primary_engine', 'unknown')} "
+        f"(available={ocr_diag.get('ocr_available')}, "
+        f"eng={ocr_diag.get('eng_traineddata_available')})"
+    )
     return HealthCheckResponse(
         status="ok",
         timestamp=datetime.utcnow(),
@@ -67,6 +73,7 @@ def health_check():
         environment=settings.ENVIRONMENT,
         services={
             "ml_engine": ml_service.check_health(),
+            "ocr_engine": ocr_status,
             "gemini": rag_health.get("gemini", "unknown"),
             "qdrant": rag_health.get("qdrant", "unknown"),
             "knowledge_base": rag_health.get("knowledge_base_chunks", "active"),
@@ -1010,6 +1017,13 @@ async def get_advisory_history(limit: int = Query(20, ge=1, le=100)):
     return {"count": len(records), "advisories": records}
 
 
+@router.delete("/advisory/history/{advisory_id}", summary="Delete Stored Farmer Advisory Record")
+async def delete_advisory_history_item(advisory_id: str):
+    """Deletes a saved advisory or analysis record by ID from backend storage."""
+    deleted = firebase_service.delete_advisory_record(advisory_id)
+    return {"deleted": deleted, "advisory_id": advisory_id}
+
+
 @router.get("/advisory/weather", summary="Get Weather, Forecast & Disease Suitability for Advisory")
 async def get_advisory_weather(
     lat: float = Query(..., ge=-90.0, le=90.0),
@@ -1087,6 +1101,9 @@ async def extract_location_from_image(file: UploadFile = File(...)):
     ocr_res = await asyncio.to_thread(ocr_service.extract_from_image_bytes, contents)
     ocr_lat = ocr_res.get("latitude")
     ocr_lon = ocr_res.get("longitude")
+    capture_dt = capture_dt or ocr_res.get("capture_datetime")
+    ocr_available = bool(ocr_res.get("ocr_available", False))
+    ocr_error = ocr_res.get("ocr_error")
 
     # 3. Conflict detection when both native EXIF and printed OCR coordinates are present
     has_conflict = False
@@ -1195,6 +1212,8 @@ async def extract_location_from_image(file: UploadFile = File(...)):
         "ocr_coordinates": {"latitude": ocr_lat, "longitude": ocr_lon} if ocr_lat is not None and ocr_lon is not None else None,
         "capture_datetime": capture_dt,
         "raw_ocr_text": ocr_res.get("raw_text", ""),
+        "ocr_available": ocr_available,
+        "ocr_error": ocr_error,
     }
 
 @router.get("/location/reverse-geocode", summary="Reverse Geocode Coordinates")

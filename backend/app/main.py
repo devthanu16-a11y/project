@@ -6,6 +6,7 @@ import logging
 
 from .core.config import settings
 from .api.endpoints import router as api_router
+from .services.ocr_service import ocr_service
 
 logging.basicConfig(
     level=logging.INFO if not settings.DEBUG else logging.DEBUG,
@@ -77,6 +78,11 @@ def create_application() -> FastAPI:
 
     # Include API router
     app.include_router(api_router, prefix="/api")
+
+    @app.on_event("startup")
+    def log_startup_diagnostics():
+        diag = ocr_service.get_diagnostics(force_refresh=True)
+        logger.info(f"OCR runtime diagnostics on startup: {diag}")
 
     @app.get("/", tags=["Root"])
     def root():

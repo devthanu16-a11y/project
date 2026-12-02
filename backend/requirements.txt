@@ -16,6 +16,7 @@ scikit-learn>=1.4.0
 matplotlib>=3.8.0
 opencv-python-headless>=4.9.0
 easyocr>=1.7.0
+pytesseract>=0.3.10
 
 # Vector DB & AI / RAG
 qdrant-client>=1.8.0

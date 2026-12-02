@@ -2,16 +2,31 @@ import io
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
+
+from ..core.config import settings
 
 logger = logging.getLogger("plant_disease_ocr")
+
+try:
+    import pytesseract
+    from pytesseract import Output as TesseractOutput
+    PYTESSERACT_IMPORTED = True
+except Exception as _pyt_err:
+    pytesseract = None
+    TesseractOutput = None
+    PYTESSERACT_IMPORTED = False
+    logger.warning(f"pytesseract import unavailable: {_pyt_err}")
 
 # Standard list of Indian states & UTs plus major global countries for structured address parsing
 # (used strictly to classify parsed tokens from OCR text, never to fabricate values).
@@ -33,32 +48,125 @@ KNOWN_COUNTRIES = {
 
 class OCRLocationService:
     """
-    Extracts printed GPS coordinates, Plus Codes, postal PIN codes, and administrative address
-    details (village/town, district, state, country) from plant photographs using EasyOCR
-    and structured regex/heuristic parsing.
+    Cross-platform OCR & GPS address parser (Windows & Linux/Render).
+    Extracts printed GPS coordinates, Plus Codes, postal PIN codes, date/time, and
+    administrative address details (village/town, district, state, country) from
+    uploaded JPEG/JPG/PNG plant photographs cleanly in memory.
+
+    Engine priority:
+      1. Tesseract OCR (pytesseract + tesseract-ocr + eng traineddata) when installed
+      2. Cached EasyOCR (when local ~/.EasyOCR/model weights are present)
+      3. Windows native OCR (Windows.Media.Ocr via PowerShell fallback on Windows)
     """
 
     def __init__(self):
         self._reader = None
         self._reader_init_failed = False
+        self._diagnostics_cache: Optional[Dict[str, Any]] = None
+        self._configured_tesseract_cmd: Optional[str] = None
 
-    def _get_reader(self):
-        if self._reader is not None:
-            return self._reader
-        if self._reader_init_failed:
-            return None
-        # Only instantiate EasyOCR if model weights are already cached locally,
-        # avoiding multi-minute network downloads or timeouts during API requests.
+    @staticmethod
+    def _resolve_tesseract_cmd() -> Optional[str]:
+        """Environment-aware Tesseract executable lookup (never uses hardcoded OS-specific paths)."""
+        env_cmd = (settings.TESSERACT_CMD or os.getenv("TESSERACT_CMD") or "").strip()
+        if env_cmd and os.path.isfile(env_cmd):
+            return env_cmd
+        return shutil.which("tesseract")
+
+    def get_diagnostics(self, force_refresh: bool = False) -> Dict[str, Any]:
+        """Inspects runtime availability, version, and English traineddata across OCR engines."""
+        if self._diagnostics_cache is not None and not force_refresh:
+            return dict(self._diagnostics_cache)
+
+        tesseract_cmd = self._resolve_tesseract_cmd()
+        tesseract_available = False
+        tesseract_version = None
+        eng_available = False
+        languages: List[str] = []
+
+        if tesseract_cmd and PYTESSERACT_IMPORTED:
+            try:
+                pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+                self._configured_tesseract_cmd = tesseract_cmd
+                ver_proc = subprocess.run(
+                    [tesseract_cmd, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                first_line = (ver_proc.stdout or ver_proc.stderr or "").strip().splitlines()
+                if ver_proc.returncode == 0 and first_line:
+                    tesseract_version = first_line[0].strip()
+
+                langs_proc = subprocess.run(
+                    [tesseract_cmd, "--list-langs"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if langs_proc.returncode == 0:
+                    languages = [
+                        ln.strip()
+                        for ln in (langs_proc.stdout or "").splitlines()
+                        if ln.strip() and not ln.strip().lower().startswith("list of available")
+                    ]
+                    eng_available = "eng" in languages
+                tesseract_available = bool(tesseract_version and eng_available)
+            except Exception as e:
+                logger.warning(f"[OCR-DIAG] Tesseract binary probe failed: {e}")
+
         model_dir = os.path.join(os.path.expanduser("~"), ".EasyOCR", "model")
-        has_cached_models = (
+        easyocr_cached = (
             os.path.exists(os.path.join(model_dir, "craft_mlt_25k.pth"))
             and (
                 os.path.exists(os.path.join(model_dir, "english_g2.pth"))
                 or os.path.exists(os.path.join(model_dir, "latin_g2.pth"))
             )
         )
-        if not has_cached_models:
-            logger.info("EasyOCR weights not cached locally; using Windows native OCR engine.")
+        win_ocr_available = (
+            sys.platform.startswith("win")
+            and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "win_ocr.ps1"))
+        )
+
+        any_available = tesseract_available or easyocr_cached or win_ocr_available
+        primary_engine = (
+            "tesseract"
+            if tesseract_available
+            else ("easyocr" if easyocr_cached else ("windows_ocr" if win_ocr_available else "unavailable"))
+        )
+
+        diag = {
+            "ocr_available": any_available,
+            "primary_engine": primary_engine,
+            "tesseract_available": tesseract_available,
+            "tesseract_cmd": tesseract_cmd,
+            "tesseract_version": tesseract_version,
+            "eng_traineddata_available": eng_available,
+            "tesseract_languages": languages,
+            "easyocr_cached": easyocr_cached,
+            "windows_ocr_available": win_ocr_available,
+            "pytesseract_installed": PYTESSERACT_IMPORTED,
+        }
+        self._diagnostics_cache = diag
+        logger.info(
+            "[OCR-STARTUP-DIAG] available=%s, primary=%s, tesseract=%s (version=%s, eng=%s), easyocr_cached=%s, windows_ocr=%s",
+            any_available,
+            primary_engine,
+            tesseract_available,
+            tesseract_version,
+            eng_available,
+            easyocr_cached,
+            win_ocr_available,
+        )
+        return dict(diag)
+
+    def _get_easyocr_reader(self):
+        if self._reader is not None:
+            return self._reader
+        if self._reader_init_failed:
+            return None
+        diag = self.get_diagnostics()
+        if not diag.get("easyocr_cached"):
             self._reader_init_failed = True
             return None
         try:
@@ -66,13 +174,67 @@ class OCRLocationService:
             self._reader = easyocr.Reader(["en"], gpu=False, verbose=False, download_enabled=False)
             return self._reader
         except Exception as e:
-            logger.warning(f"EasyOCR initialization unavailable ({e})")
+            logger.warning(f"[OCR-ENGINE] EasyOCR initialization unavailable ({e})")
             self._reader_init_failed = True
             return None
 
     @staticmethod
+    def _run_tesseract_ocr(region: np.ndarray) -> Tuple[List[str], List[float]]:
+        """Runs Tesseract OCR cleanly in memory without writing permanent disk files."""
+        if not PYTESSERACT_IMPORTED:
+            return [], []
+
+        if len(region.shape) == 3:
+            rgb_or_gray = cv2.cvtColor(region, cv2.COLOR_BGR2RGB)
+        else:
+            rgb_or_gray = region
+
+        # PSM 6 (uniform block of text) is reliable for dense GPS Map Camera overlays
+        lines_out: List[str] = []
+        confs_out: List[float] = []
+        for psm in ("--oem 3 --psm 6", "--oem 3 --psm 11"):
+            data = pytesseract.image_to_data(
+                rgb_or_gray,
+                lang="eng",
+                config=psm,
+                output_type=TesseractOutput.DICT,
+            )
+            grouped: Dict[Tuple[int, int, int], List[Tuple[str, float]]] = {}
+            n_items = len(data.get("text", []))
+            for i in range(n_items):
+                word = (data["text"][i] or "").strip()
+                if not word:
+                    continue
+                try:
+                    conf = float(data["conf"][i])
+                except Exception:
+                    conf = -1.0
+                key = (
+                    int(data.get("block_num", [0] * n_items)[i]),
+                    int(data.get("par_num", [0] * n_items)[i]),
+                    int(data.get("line_num", [0] * n_items)[i]),
+                )
+                grouped.setdefault(key, []).append((word, max(0.0, conf / 100.0) if conf >= 0 else 0.5))
+
+            for key in sorted(grouped.keys()):
+                words_and_confs = grouped[key]
+                line_text = " ".join(w for w, _ in words_and_confs).strip()
+                if line_text:
+                    lines_out.append(line_text)
+                    avg_line_conf = sum(c for _, c in words_and_confs) / len(words_and_confs)
+                    confs_out.append(avg_line_conf)
+
+            # Stop early if PSM 6 already captured coordinates cleanly
+            if lines_out:
+                lat_tmp, lon_tmp = OCRLocationService.parse_coordinates("\n".join(lines_out))
+                if lat_tmp is not None and lon_tmp is not None:
+                    break
+
+        return lines_out, confs_out
+
+    @staticmethod
     def _run_windows_ocr(region: np.ndarray) -> List[str]:
-        """Runs built-in Windows.Media.Ocr engine via PowerShell on an image region."""
+        """Runs built-in Windows.Media.Ocr engine via PowerShell when running locally on Windows."""
         if not sys.platform.startswith("win"):
             return []
         ps_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "win_ocr.ps1")
@@ -102,62 +264,148 @@ class OCRLocationService:
                     pass
 
     @staticmethod
-    def _preprocess_regions(image_bytes: bytes) -> List[np.ndarray]:
+    def _decode_image_from_bytes(image_bytes: bytes) -> Tuple[np.ndarray, str, Tuple[int, int]]:
         """
-        Prepares image regions for OCR:
-        1) Bottom 40% strip (where GPS Map Camera / mobile camera watermarks usually live), upscaled if small
-        2) Top 25% strip (some camera apps stamp top banner)
-        3) Full image (for arbitrary placement or cropped screenshots)
+        Decodes PNG/JPEG bytes in memory using Pillow + EXIF orientation normalization
+        so camera rotation and alpha channels render properly without disk writes.
         """
-        arr = np.frombuffer(image_bytes, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-            img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+        with Image.open(io.BytesIO(image_bytes)) as pil_img:
+            detected_format = (pil_img.format or "UNKNOWN").upper()
+            pil_oriented = ImageOps.exif_transpose(pil_img)
 
-        h, w = img.shape[:2]
-        regions: List[np.ndarray] = []
+            # Flatten RGBA/LA/P onto clean background so text contrast is preserved
+            if pil_oriented.mode in ("RGBA", "LA") or (
+                pil_oriented.mode == "P" and "transparency" in pil_oriented.info
+            ):
+                rgba = pil_oriented.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb_img = bg
+            else:
+                rgb_img = pil_oriented.convert("RGB")
 
-        # Full image (resize down if huge for reasonable CPU latency, upscale if very small)
-        if max(h, w) > 1600:
-            scale = 1600.0 / max(h, w)
-            resized = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-        elif max(h, w) < 600:
-            scale = 900.0 / max(h, w)
-            resized = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
-        else:
-            resized = img
+            np_rgb = np.array(rgb_img)
+            bgr_img = cv2.cvtColor(np_rgb, cv2.COLOR_RGB2BGR)
+            h, w = bgr_img.shape[:2]
+            return bgr_img, detected_format, (w, h)
 
-        # Crop bottom overlay banner (often small crisp watermark text)
-        bh_start = int(h * 0.55)
-        bottom_crop = img[bh_start:h, 0:w]
-        if bottom_crop.size > 0 and bottom_crop.shape[1] < 1200:
-            scale_b = min(2.0, 1200.0 / max(1, bottom_crop.shape[1]))
-            bottom_crop = cv2.resize(
-                bottom_crop,
-                (int(bottom_crop.shape[1] * scale_b), int(bottom_crop.shape[0] * scale_b)),
+    @staticmethod
+    def _enhance_overlay_variants(crop: np.ndarray) -> List[np.ndarray]:
+        """
+        Builds crisp variants for watermark overlays while preserving full readable resolution:
+          - Upscaled color crop (good for light backgrounds / dark text)
+          - Inverted high-contrast grayscale crop when overlay is dark with bright white/yellow text
+        """
+        variants: List[np.ndarray] = []
+        ch, cw = crop.shape[:2]
+        if ch <= 0 or cw <= 0:
+            return variants
+
+        if cw < 1500:
+            scale = min(2.2, 1500.0 / max(1, cw))
+            upscaled = cv2.resize(
+                crop,
+                (int(cw * scale), int(ch * scale)),
                 interpolation=cv2.INTER_CUBIC,
             )
-        if bottom_crop.size > 0:
-            regions.append(bottom_crop)
+        else:
+            upscaled = crop
 
-        regions.append(resized)
-        return regions
+        gray = cv2.cvtColor(upscaled, cv2.COLOR_BGR2GRAY)
+        mean_luma = float(np.mean(gray))
+        if mean_luma < 135.0:
+            # GPS Map Camera dark overlay (white text on dark translucent strip) -> invert for sharp black-on-white OCR
+            inverted = cv2.bitwise_not(gray)
+            _, sharp_bw = cv2.threshold(inverted, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            variants.append(cv2.cvtColor(sharp_bw, cv2.COLOR_GRAY2BGR))
 
-    def run_ocr(self, image_bytes: bytes) -> Tuple[List[str], float]:
+        variants.append(upscaled)
+        return variants
+
+    @classmethod
+    def _preprocess_regions(cls, image_bytes: bytes) -> Tuple[List[np.ndarray], Dict[str, Any]]:
         """
-        Runs OCR (EasyOCR if cached, otherwise Windows native OcrEngine) across watermark region
-        and full image, returning deduplicated text lines and recognition confidence.
+        Decodes image bytes cleanly, fixes orientation, preserves high resolution,
+        and isolates overlay regions (bottom banner, top banner, full image).
         """
-        reader = self._get_reader()
-        regions = self._preprocess_regions(image_bytes)
+        img, detected_format, (w, h) = cls._decode_image_from_bytes(image_bytes)
+        regions: List[np.ndarray] = []
+
+        # 1. Bottom overlay banner (common GPS Map Camera placement)
+        bh_start = int(h * 0.52)
+        bottom_crop = img[bh_start:h, 0:w]
+        regions.extend(cls._enhance_overlay_variants(bottom_crop))
+
+        # 2. Top overlay banner (alternative camera timestamp apps)
+        th_end = int(h * 0.30)
+        top_crop = img[0:th_end, 0:w]
+        regions.extend(cls._enhance_overlay_variants(top_crop))
+
+        # 3. Full image preserving resolution cleanly
+        if max(h, w) < 900:
+            scale = 1100.0 / max(1, max(h, w))
+            full_img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+        else:
+            full_img = img
+        regions.append(full_img)
+
+        decode_meta = {
+            "detected_format": detected_format,
+            "decoded_width": w,
+            "decoded_height": h,
+            "regions_prepared": len(regions),
+        }
+        return regions, decode_meta
+
+    def run_ocr(self, image_bytes: bytes) -> Tuple[List[str], float, Dict[str, Any]]:
+        """
+        Runs cross-platform OCR across watermark regions and full image,
+        returning deduplicated lines, mean confidence, and structured diagnostics.
+        """
+        t0 = time.perf_counter()
+        diag = self.get_diagnostics()
+        meta: Dict[str, Any] = {
+            "ocr_available": diag["ocr_available"],
+            "engine_used": diag["primary_engine"],
+            "engine_version": diag.get("tesseract_version"),
+            "language_available": diag.get("eng_traineddata_available") or diag.get("easyocr_cached") or diag.get("windows_ocr_available"),
+            "ocr_error": None,
+        }
+
+        try:
+            regions, decode_meta = self._preprocess_regions(image_bytes)
+            meta.update(decode_meta)
+        except Exception as e:
+            meta["ocr_duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            meta["ocr_error"] = "Unable to decode uploaded image for text recognition."
+            logger.exception("[OCR-DECODE-ERROR] Failed to decode/preprocess image bytes: %s", e)
+            return [], 0.0, meta
+
+        if not diag["ocr_available"]:
+            meta["ocr_duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            meta["ocr_error"] = (
+                "Text recognition engine is currently unavailable on the server. "
+                "Please enter the observation location manually."
+            )
+            logger.error("[OCR-ENGINE-MISSING] No OCR engine available: %s", diag)
+            return [], 0.0, meta
+
+        reader = self._get_easyocr_reader() if not diag["tesseract_available"] else None
         seen_normalized = set()
         lines: List[str] = []
         confidences: List[float] = []
 
         for idx, region in enumerate(regions):
             try:
-                if reader is not None:
+                if diag["tesseract_available"]:
+                    t_lines, t_confs = self._run_tesseract_ocr(region)
+                    for clean, conf in zip(t_lines, t_confs):
+                        norm = clean.lower()
+                        if norm not in seen_normalized:
+                            seen_normalized.add(norm)
+                            lines.append(clean)
+                            confidences.append(float(conf))
+                elif reader is not None:
                     results = reader.readtext(region, detail=1, paragraph=False)
                     for _bbox, text, conf in results:
                         clean = " ".join(str(text).strip().split())
@@ -177,17 +425,31 @@ class OCRLocationService:
                             lines.append(clean)
                             confidences.append(0.85)
 
-                # If bottom watermark already yielded clear GPS coordinates, no need to scan full image redundantly
-                if idx == 0 and lines:
+                # Once bottom overlay yields both coordinates AND address text, avoid redundant full-frame passes
+                if lines:
                     joined = "\n".join(lines)
                     lat_tmp, lon_tmp = self.parse_coordinates(joined)
-                    if lat_tmp is not None and lon_tmp is not None:
+                    if lat_tmp is not None and lon_tmp is not None and idx >= 1:
                         break
             except Exception as e:
-                logger.debug(f"OCR region {idx} read warning: {e}")
+                logger.warning(f"[OCR-REGION-WARN] Region {idx} failed cleanly: {e}")
+                logger.debug(traceback.format_exc())
 
         mean_conf = round(sum(confidences) / len(confidences), 4) if confidences else 0.0
-        return lines, mean_conf
+        meta["ocr_duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        meta["lines_extracted"] = len(lines)
+        logger.info(
+            "[OCR-EXEC] engine=%s format=%s size=%sx%s regions=%s lines=%s conf=%s duration_ms=%s",
+            meta["engine_used"],
+            meta.get("detected_format"),
+            meta.get("decoded_width"),
+            meta.get("decoded_height"),
+            meta.get("regions_prepared"),
+            len(lines),
+            mean_conf,
+            meta["ocr_duration_ms"],
+        )
+        return lines, mean_conf, meta
 
     @staticmethod
     def _dms_to_decimal(deg: float, minutes: float, seconds: float, direction: str) -> float:
@@ -207,7 +469,6 @@ class OCRLocationService:
         if not text:
             return None, None
 
-        # Fix common OCR confusions around numbers/labels (e.g., 'O' -> '0' in numeric contexts only carefully)
         normalized = text.replace("°", "° ").replace("º", "° ")
 
         # 1. Explicit Lat / Lon labels (most common in GPS Map Camera)
@@ -252,7 +513,7 @@ class OCRLocationService:
             if cls._is_valid_coord_pair(lat_val, lon_val):
                 return lat_val, lon_val
 
-        # 3. Unlabeled decimal coordinate pair e.g. "15.83633, 80.368077" or "15.83633° N, 80.368077° E"
+        # 3. Unlabeled decimal coordinate pair e.g. "15.83633, 80.368077"
         pair_match = re.search(
             r"([+-]?\d{1,2}\.\d{3,12})\s*°?\s*([NS])?\s*[,;\s/]+\s*([+-]?\d{1,3}\.\d{3,12})\s*°?\s*([EW])?",
             normalized,
@@ -299,17 +560,31 @@ class OCRLocationService:
         """Extracts 6-digit Indian PIN code or labeled postal code without grabbing time/year/coordinates."""
         if not text:
             return None
-        # First check explicit PIN/Postal label
         labeled = re.search(r"(?:pin(?:\s*code)?|postal(?:\s*code)?|zip)\s*[:\-]?\s*(\d{5,6})\b", text, flags=re.IGNORECASE)
         if labeled:
             return labeled.group(1)
-        # Standalone 6-digit PIN code (Indian PINs start with 1-8)
         for line in text.splitlines():
-            # Avoid matching decimal fractions after '.'
             cleaned = re.sub(r"\d+\.\d+", " ", line)
             m = re.search(r"\b([1-8]\d{5})\b", cleaned)
             if m:
                 return m.group(1)
+        return None
+
+    @staticmethod
+    def parse_capture_datetime(text: str) -> Optional[str]:
+        """Extracts printed capture date & time stamps such as '12/09/2024 09:45 AM' or '2024-09-12 09:45:00'."""
+        if not text:
+            return None
+        patterns = [
+            r"\b(\d{4}[-/:]\d{2}[-/:]\d{2}\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\b",
+            r"\b(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\b",
+            r"\b(\d{4}[-/:]\d{2}[-/:]\d{2})\b",
+            r"\b(\d{1,2}[-/]\d{1,2}[-/]\d{4})\b",
+        ]
+        for pat in patterns:
+            m = re.search(pat, text, flags=re.IGNORECASE)
+            if m:
+                return " ".join(m.group(1).split())
         return None
 
     @classmethod
@@ -324,7 +599,6 @@ class OCRLocationService:
         state: Optional[str] = None
         country: Optional[str] = None
 
-        # Filter out coordinate lines, timestamps, battery/camera header tags
         noise_patterns = re.compile(
             r"^(?:gps\s*map\s*camera|shot\s*on|notecam|timestamp|gmt|utc|am|pm|lat|lon|lng)\b",
             flags=re.IGNORECASE,
@@ -341,7 +615,6 @@ class OCRLocationService:
                 continue
             if noise_patterns.match(line) and "," not in line:
                 continue
-            # Keep lines that have commas, state/country tokens, plus_code, or pincode
             low = line.lower()
             has_geo_signal = (
                 "," in line
@@ -354,10 +627,8 @@ class OCRLocationService:
             if has_geo_signal:
                 address_candidates.append(line)
 
-        # Build clean address string
         cleaned_parts: List[str] = []
         for cand in address_candidates:
-            # Strip leading plus code if at start of a line
             c = cand
             if plus_code:
                 c = re.sub(rf"\b{re.escape(plus_code)}\b[\s,]*", "", c, flags=re.IGNORECASE).strip(" ,")
@@ -366,10 +637,8 @@ class OCRLocationService:
 
         full_address = ", ".join(cleaned_parts) if cleaned_parts else None
         if full_address:
-            # Clean duplicate commas/spaces
             full_address = re.sub(r"\s*,\s*", ", ", full_address).strip(" ,")
 
-        # Parse comma-separated tokens from full_address (or all lines)
         all_tokens: List[str] = []
         if full_address:
             for tok in full_address.split(","):
@@ -379,11 +648,9 @@ class OCRLocationService:
                 if t:
                     all_tokens.append(t)
 
-        # Detect country, state, district, village from tokens
         non_admin_tokens: List[str] = []
         for tok in all_tokens:
             low = tok.lower()
-            # Check trailing country inside a token e.g. "Andhra Pradesh 523155" -> handled above
             matched_country = next((co for co in KNOWN_COUNTRIES if re.search(rf"\b{re.escape(co)}\b", low)), None)
             matched_state = next((st for st in KNOWN_STATES if re.search(rf"\b{re.escape(st)}\b", low)), None)
 
@@ -402,19 +669,15 @@ class OCRLocationService:
                 continue
             non_admin_tokens.append(tok)
 
-        # If address tokens exist alongside state/country, the locality/village/town precedes district/state
         if non_admin_tokens:
-            # Check for explicit Village label
             for tok in non_admin_tokens:
                 vm = re.search(r"(?:village|town|city)\s*[:\-]?\s*(.+)", tok, flags=re.IGNORECASE)
                 if vm:
                     village = vm.group(1).strip()
                     break
             if village is None:
-                # Filter out pure numbers
                 text_tokens = [t for t in non_admin_tokens if not re.fullmatch(r"[\d\s\-]+", t)]
                 if len(text_tokens) >= 2 and district is None and state is not None:
-                    # e.g. ["Chirala", "Prakasam"] before state
                     village = text_tokens[-2]
                     district = text_tokens[-1]
                 elif text_tokens:
@@ -434,6 +697,7 @@ class OCRLocationService:
         lat, lon = self.parse_coordinates(raw_text)
         plus_code = self.parse_plus_code(raw_text)
         pincode = self.parse_pincode(raw_text)
+        capture_dt = self.parse_capture_datetime(raw_text)
         addr_info = self.parse_address_components(lines, plus_code, pincode)
 
         return {
@@ -441,6 +705,7 @@ class OCRLocationService:
             "longitude": lon,
             "plus_code": plus_code,
             "pincode": pincode,
+            "capture_datetime": capture_dt,
             "address": addr_info.get("address"),
             "village": addr_info.get("village"),
             "district": addr_info.get("district"),
@@ -451,13 +716,23 @@ class OCRLocationService:
         }
 
     def extract_from_image_bytes(self, image_bytes: bytes) -> Dict[str, Any]:
-        """Runs EasyOCR on image bytes and returns parsed structured location fields."""
-        lines, mean_conf = self.run_ocr(image_bytes)
+        """Runs cross-platform OCR on image bytes and returns parsed structured location fields + diagnostics."""
+        lines, mean_conf, diag_meta = self.run_ocr(image_bytes)
         raw_text = "\n".join(lines)
         parsed = self.parse_text_block(raw_text, ocr_confidence=mean_conf)
+        parsed["ocr_diagnostics"] = diag_meta
+        parsed["ocr_error"] = diag_meta.get("ocr_error")
+        parsed["ocr_available"] = bool(diag_meta.get("ocr_available", False))
         logger.info(
-            f"[OCR-LOCATION] lines={len(lines)}, conf={mean_conf}, lat={parsed['latitude']}, lon={parsed['longitude']}, "
-            f"plus_code={parsed['plus_code']}, pincode={parsed['pincode']}, address={parsed['address']}"
+            "[OCR-LOCATION] lines=%s, conf=%s, lat=%s, lon=%s, plus_code=%s, pincode=%s, capture_dt=%s, address=%s",
+            len(lines),
+            mean_conf,
+            parsed["latitude"],
+            parsed["longitude"],
+            parsed["plus_code"],
+            parsed["pincode"],
+            parsed["capture_datetime"],
+            parsed["address"],
         )
         return parsed
 

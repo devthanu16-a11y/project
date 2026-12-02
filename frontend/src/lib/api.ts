@@ -58,6 +58,8 @@ export interface ImageLocationExtractResponse {
   ocr_coordinates?: { latitude: number; longitude: number } | null;
   capture_datetime?: string | null;
   raw_ocr_text?: string;
+  ocr_available?: boolean;
+  ocr_error?: string | null;
 }
 
 export interface ModelPrediction {
@@ -756,6 +758,15 @@ export async function fetchAdvisoryHistory(limit: number = 10): Promise<{ count:
     15000
   );
   return parseJsonResponse<{ count: number; advisories: any[] }>(res, 'Failed to load advisory history');
+}
+
+export async function deleteAdvisoryHistoryItem(advisoryId: string): Promise<{ deleted: boolean; advisory_id: string }> {
+  const res = await fetchWithHandling(
+    `${API_BASE_URL}/advisory/history/${encodeURIComponent(advisoryId)}`,
+    { method: 'DELETE' },
+    15000
+  );
+  return parseJsonResponse<{ deleted: boolean; advisory_id: string }>(res, 'Failed to delete history record');
 }
 
 export async function fetchAdvisoryWeather(

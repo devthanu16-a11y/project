@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     # CNN Confidence Threshold (below this threshold -> uncertain diagnosis)
     CNN_CONFIDENCE_THRESHOLD: float = 0.60
 
+    # Optional override for Tesseract binary path (leave empty to auto-detect via PATH)
+    TESSERACT_CMD: str = ""
+
     # Core Disease Classes
     DISEASE_CLASSES: List[str] = [
         "Healthy",

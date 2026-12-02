@@ -34,6 +34,7 @@ import {
   AdvisoryResponse,
   analyzeVideoFile,
   analyzeVideoWithMultipart,
+  deleteAdvisoryHistoryItem,
   DiseasePredictionResult,
   fetchAdvisoryHistory,
   fetchTrainingStatus,
@@ -363,6 +364,43 @@ export default function PlantDiseasePlatformPage() {
     }
   }, []);
 
+  const handleDeleteHistoryReport = useCallback(
+    async (item: StoredAnalysisHistoryItem) => {
+      const idsToRemove = new Set<string>([item.id]);
+      if (item.advisory?.advisory_id) {
+        idsToRemove.add(item.advisory.advisory_id);
+      }
+
+      setLocalHistory((prev) => {
+        const next = prev.filter((x) => !idsToRemove.has(x.id));
+        try {
+          localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+
+      setBackendHistory((prev) =>
+        prev.filter((rec) => {
+          const recId = rec.advisory_id || rec.id;
+          return !recId || !idsToRemove.has(recId);
+        })
+      );
+
+      for (const targetId of Array.from(idsToRemove)) {
+        try {
+          await deleteAdvisoryHistoryItem(targetId);
+        } catch {
+          // Local browser-only records may not exist in backend memory after restart
+        }
+      }
+
+      pushNotification('Saved report removed from analysis history.', 'info');
+    },
+    [pushNotification]
+  );
+
   // Lazy load tab data when user visits Model Dashboard or Analysis History
   useEffect(() => {
     if (activeTab === 'models' && !trainingStatus && !trainingLoading) {
@@ -562,7 +600,8 @@ export default function PlantDiseasePlatformPage() {
           setLocationSource('user_manual');
           setLocationConfirmed(false);
           setLocationNoticeMsg(
-            'No embedded or printed location was found in this image. Please search or click the map to set the field location.'
+            extracted.ocr_error ||
+              'No embedded or printed location was found in this image. Please search or click the map to set the field location.'
           );
           pushNotification('Location confirmation required.', 'warning');
         }
@@ -1985,6 +2024,7 @@ export default function PlantDiseasePlatformPage() {
             loading={historyLoading}
             error={historyError}
             onRefresh={loadAnalysisHistory}
+            onDeleteReport={handleDeleteHistoryReport}
           />
         )}
       </main>

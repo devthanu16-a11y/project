@@ -161,7 +161,7 @@ This repository includes a [`render.yaml`](render.yaml) Render Blueprint definin
    - Click **Apply** to build and launch both web services.
 
 2. **Blueprint Highlights:**
-   - **Backend (`plant-disease-backend`):** Uses Python `3.11.9` with PyTorch CPU wheels (`https://download.pytorch.org/whl/cpu`) to avoid multi-gigabyte CUDA downloads, health check `/api/health`, and `ALLOW_RENDER_ORIGINS=true` for `*.onrender.com` CORS support.
+   - **Backend (`plant-disease-backend`):** Uses Docker ([`backend/Dockerfile`](backend/Dockerfile)) on Python 3.11 with `tesseract-ocr`, `tesseract-ocr-eng`, OpenCV system libraries, PyTorch CPU wheels (`https://download.pytorch.org/whl/cpu`), health check `/api/health`, and `ALLOW_RENDER_ORIGINS=true` for `*.onrender.com` CORS support.
    - **Frontend (`plant-disease-frontend`):** Builds Next.js 14 on Node `20` and automatically wires `NEXT_PUBLIC_API_URL` from the backend service host.
 
 > Note: Render's `free` tier provides 512 MB RAM and sleeps after 15 minutes of inactivity. Upgrading the backend service to `Starter` or higher provides faster warm responses and additional memory for concurrent image/video inference.

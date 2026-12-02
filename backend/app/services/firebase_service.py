@@ -129,6 +129,37 @@ class FirebaseService:
 
         return list(reversed(self._local_advisories_store))[:limit]
 
+    def delete_advisory_record(self, advisory_id: str) -> bool:
+        """Deletes an advisory or analysis record by ID from Firestore and local fallback stores."""
+        deleted = False
+        if self.db:
+            for coll in (self.ADVISORY_COLLECTION, self.COLLECTION_NAME):
+                try:
+                    doc_ref = self.db.collection(coll).document(advisory_id)
+                    if doc_ref.get().exists:
+                        doc_ref.delete()
+                        deleted = True
+                except Exception as e:
+                    logger.warning(f"Failed deleting {advisory_id} from Firestore collection {coll}: {e}")
+
+        before_adv = len(self._local_advisories_store)
+        self._local_advisories_store = [
+            rec for rec in self._local_advisories_store
+            if rec.get("advisory_id") != advisory_id and rec.get("id") != advisory_id
+        ]
+        if len(self._local_advisories_store) < before_adv:
+            deleted = True
+
+        before_rec = len(self._local_records_store)
+        self._local_records_store = [
+            rec for rec in self._local_records_store
+            if rec.get("id") != advisory_id and rec.get("analysis_id") != advisory_id
+        ]
+        if len(self._local_records_store) < before_rec:
+            deleted = True
+
+        return deleted
+
     def check_health(self) -> str:
         if self.db:
             return "connected (Firestore active)"
